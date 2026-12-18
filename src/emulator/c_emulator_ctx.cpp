@@ -292,6 +292,7 @@ void c_emulator_ctx::set_file_sources(const std::string &input_name, const std::
         throw std::runtime_error("emulator ctx: input and license filenames must be distinct");
     }
 
+    m_input_path = input_name;
     m_file_sources.clear();
     m_license_file = std::move(license);
     m_file_sources.emplace(input, &get_original_file_mapping());
@@ -775,7 +776,59 @@ uc_err c_emulator_ctx::emulate(uint64_t start, const uint64_t end, const size_t 
     }
 
     ++m_emulation_depth;
+
+    uc_hook guest_trace_handle{};
+    std::function<code_callback_t> guest_trace_callback;
+
+    if (!unthemidator_diagnostics::guest_trace_path.empty()) {
+        guest_trace_callback = [this](uc_engine*, const uint64_t address, const uint32_t size) {
+            if (unthemidator_diagnostics::guest_trace.size() >=
+                unthemidator_diagnostics::guest_trace_limit) {
+                unthemidator_diagnostics::guest_trace.pop_front();
+                ++unthemidator_diagnostics::guest_trace_dropped;
+            }
+
+            unthemidator_diagnostics::s_guest_trace_record record{};
+            record.sequence = unthemidator_diagnostics::guest_trace_total++;
+            record.address = address;
+            record.size = size;
+            record.rax = get_x86_reg_value(UC_X86_REG_RAX);
+            record.rbx = get_x86_reg_value(UC_X86_REG_RBX);
+            record.rcx = get_x86_reg_value(UC_X86_REG_RCX);
+            record.rdx = get_x86_reg_value(UC_X86_REG_RDX);
+            record.rsi = get_x86_reg_value(UC_X86_REG_RSI);
+            record.rdi = get_x86_reg_value(UC_X86_REG_RDI);
+            record.rbp = get_x86_reg_value(UC_X86_REG_RBP);
+            record.rsp = get_x86_reg_value(UC_X86_REG_RSP);
+            record.r8 = get_x86_reg_value(UC_X86_REG_R8);
+            record.r9 = get_x86_reg_value(UC_X86_REG_R9);
+            record.r10 = get_x86_reg_value(UC_X86_REG_R10);
+            record.r11 = get_x86_reg_value(UC_X86_REG_R11);
+            record.r12 = get_x86_reg_value(UC_X86_REG_R12);
+            record.r13 = get_x86_reg_value(UC_X86_REG_R13);
+            record.r14 = get_x86_reg_value(UC_X86_REG_R14);
+            record.r15 = get_x86_reg_value(UC_X86_REG_R15);
+            record.eflags = get_x86_reg_value(UC_X86_REG_EFLAGS);
+            unthemidator_diagnostics::guest_trace.push_back(record);
+        };
+    }
+
+    struct s_guest_trace_scope {
+        uc_engine *uc;
+        uc_hook handle;
+        bool active;
+
+        ~s_guest_trace_scope() {
+            if (active) {
+                uc_hook_del(uc, handle);
+            }
+        }
+    };
+
+    s_guest_trace_scope guest_trace_scope{m_uc, guest_trace_handle, false};
+
     auto result = UC_ERR_OK;
+
     try {
         while (!m_stop_requested) {
             m_hook_resume.reset();
@@ -796,14 +849,36 @@ uc_err c_emulator_ctx::emulate(uint64_t start, const uint64_t end, const size_t 
             start = *m_hook_resume;
             set_pc(start);
             result = UC_ERR_OK;
+
             if (count == 1 || (end && start == end)) {
                 break;
+            }
+
+            if (!guest_trace_scope.active &&
+                !unthemidator_diagnostics::guest_trace_path.empty() &&
+                unthemidator_diagnostics::trace_after_system_module_queries) {
+                const auto hook_result = uc_hook_add(m_uc, &guest_trace_handle, UC_HOOK_CODE,
+                    reinterpret_cast<void*>(code_callback), reinterpret_cast<void*>(&guest_trace_callback), 1, 0);
+
+                if (hook_result != UC_ERR_OK) {
+                    throw std::runtime_error("emulator ctx: failed to place post-API guest trace hook: " +
+                        std::to_string(hook_result));
+                }
+
+                guest_trace_scope.active = true;
+                unthemidator_diagnostics::trace_after_system_module_queries = false;
+
+                uc_ctl_remove_cache(m_uc, 0, UINT64_MAX);
+                uc_ctl_flush_tb(m_uc);
+                printf("[unthemidator][runtime] post-API guest trace installed at 0x%llX\n",
+                    static_cast<unsigned long long>(start));
             }
         }
     } catch (...) {
         --m_emulation_depth;
         throw;
     }
+
     --m_emulation_depth;
     return result;
 }

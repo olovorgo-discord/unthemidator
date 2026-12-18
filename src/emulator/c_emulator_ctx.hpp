@@ -38,6 +38,7 @@ public:
     [[nodiscard]] std::shared_ptr<c_memory> get_memory() const;
     [[nodiscard]] std::shared_ptr<c_imports> get_imports() const;
     [[nodiscard]] const std::vector<uint8_t>& get_original_file_mapping() const;
+    [[nodiscard]] const std::string& get_input_path() const { return m_input_path; }
 
     struct s_file_handle {
         const std::vector<uint8_t> *m_data = nullptr;
@@ -105,7 +106,7 @@ public:
     }
 
     template <typename T>
-    [[nodiscard]] bool write(const uint64_t address, T value) {
+    [[nodiscard]] bool write(const uint64_t address, T value) const {
         static_assert(std::is_trivially_copyable_v<T>, "write<T> requires a trivially copyable type");
 
         if (c_memory::overlaps_shared_data(address, sizeof(T))) {
@@ -186,6 +187,7 @@ private:
 
     std::unordered_map<std::string, const std::vector<uint8_t>*> m_file_sources{};
 
+    std::string m_input_path{};
     std::vector<uint8_t> m_license_file{};
     std::unordered_map<uint64_t, s_file_handle> m_file_handles{};
 

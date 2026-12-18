@@ -4,12 +4,17 @@
 #include <codecvt>
 #include <locale>
 #include <cstdint>
+#include <cstdlib>
+#include <fstream>
+#include <cerrno>
 #include <stdexcept>
 #include <string>
 #include <vector>
 #include <algorithm>
+#include <array>
 
 #include "../unpacker/c_themida_unpacker.hpp"
+#include "synthetic_system_modules.generated.hpp"
 
 namespace {
     template<typename T>
@@ -36,6 +41,47 @@ namespace {
         }
     }
 
+
+    void dump_runtime_image_on_message_box(const c_emulator_ctx *ctx) {
+        const char *output_path = std::getenv("UNTHEMIDATOR_RUNTIME_DUMP_PATH");
+
+        if (!output_path || !output_path[0]) {
+            return;
+        }
+
+        try {
+            const auto &mapped_image = ctx->get_memory()->get_mapped_image();
+            auto output = std::ofstream(output_path, std::ios::binary | std::ios::trunc);
+
+            if (!output) {
+                printf("[unthemidator][runtime] failed to open runtime image dump: %s\n", output_path);
+                return;
+            }
+
+            output.write(reinterpret_cast<const char *>(mapped_image.data()),
+                static_cast<std::streamsize>(mapped_image.size()));
+
+            printf("[unthemidator][runtime] dumped runtime image: %s (%llu bytes, image_base=0x%llX, ok=%d)\n",
+                output_path, static_cast<unsigned long long>(mapped_image.size()),
+                static_cast<unsigned long long>(ctx->get_memory()->get_image_base()),
+                output.good() ? 1 : 0);
+        } catch (...) {
+            printf("[unthermidator][runtime] failed to write runtime image dump: %s\n", output_path);
+        }
+    }
+    std::string quoted_input_path(const c_emulator_ctx *ctx) {
+        std::string command_line = "\"";
+        command_line += ctx->get_input_path();
+        command_line += '"';
+        return command_line;
+    }
+
+    std::string input_file_name(const c_emulator_ctx *ctx) {
+        const auto &path = ctx->get_input_path();
+        const auto separator = path.find_last_of("\\/");
+        return separator == std::string::npos ? path : path.substr(separator + 1);
+    }
+
     constexpr uint32_t k_protection_marker = 0x676767;
     constexpr uint64_t k_created_thread_handle = 0x1337;
 
@@ -44,7 +90,7 @@ namespace {
                (ctx->get_arch() == e_architecture::k_x86 ? offset32 : offset64);
     }
 
-    void write_last_error(c_emulator_ctx *ctx, const uint32_t error) {
+    void write_last_error(const c_emulator_ctx *ctx, const uint32_t error) {
         if (!ctx->write<uint32_t>(teb_field(ctx, 0x34, 0x68), error)) {
             throw std::runtime_error("failed to write last error");
         }
@@ -119,6 +165,7 @@ namespace {
             const char *name;
         };
 
+        const std::string input_process_name = input_file_name(ctx);
         const s_process processes[] = {
             {4, 0, 80, 8, "System"},
             {256, 4, 2, 11, "smss.exe"},
@@ -127,7 +174,7 @@ namespace {
             {512, 448, 6, 9, "services.exe"},
             {576, 448, 8, 9, "lsass.exe"},
             {768, 512, 10, 8, "svchost.exe"},
-            {snapshot->m_process_id, 0, 1, 8, "bebra.exe"},
+            {snapshot->m_process_id, 0, 1, 8, input_process_name.c_str()},
         };
         const auto index = first ? 0 : snapshot->m_index;
 
@@ -211,13 +258,24 @@ void hooks::get_module_handle(const c_emulator_ctx *ctx) {
         return;
     }
 
-    const auto module_handle = ctx->get_imports()->load_module(module_name);
+    uint64_t module_handle = 0;
+
+    try {
+        module_handle = ctx->get_imports()->load_module(module_name);
+    } catch (const std::runtime_error &error) {
+        module_handle = 0;
+        write_last_error(ctx, 126); // ERROR_MOD_NOT_FOUND
+        std::cerr << "[unthemidator][runtime] failed to parse module " << module_name <<
+            " while handling GetModuleHandleA: " << error.what() << std::endl;
+    }
+
     ctx->set_result(module_handle);
 
     if (module_handle) {
         std::cout << "[unthemidator][runtime] loaded module: " << module_name << " (forwarded to unthemidator.dummy) - 0x" <<
                 std::hex << module_handle << std::dec << std::endl;
     } else {
+        write_last_error(ctx, 126); // ERROR_MOD_NOT_FOUND
         std::cerr << "[unthemidator][runtime] failed to load module " << module_name <<
             ". Place the module in modules/ directory so the imports can be recovered" << std::endl;
     }
@@ -345,8 +403,13 @@ void hooks::local_alloc(c_emulator_ctx *ctx) {
 void hooks::get_command_line_a(c_emulator_ctx *ctx) {
     const auto str_location = ctx->allocate_storage(0x100);
 
-    const std::string command_line = R"("C:\bebra.exe")";
-    uc_mem_write(ctx->get_uc(), str_location, command_line.data(), command_line.length());
+    std::string command_line = quoted_input_path(ctx);
+    command_line.push_back('\0');
+
+    if (command_line.size() > 0x100 ||
+        uc_mem_write(ctx->get_uc(), str_location, command_line.data(), command_line.size()) != UC_ERR_OK) {
+        throw std::runtime_error("hooks: failed to write GetCommandLineA buffer");
+    }
 
     ctx->set_result(str_location);
 }
@@ -354,8 +417,15 @@ void hooks::get_command_line_a(c_emulator_ctx *ctx) {
 void hooks::get_command_line_w(c_emulator_ctx *ctx) {
     const auto str_location = ctx->allocate_storage(0x100);
 
-    constexpr char16_t command_line[] = uR"("C:\bebra.exe")";
-    uc_mem_write(ctx->get_uc(), str_location, command_line, sizeof(command_line));
+    std::wstring_convert<std::codecvt_utf8_utf16<char16_t>, char16_t> converter;
+    std::u16string command_line = converter.from_bytes(quoted_input_path(ctx));
+    command_line.push_back(u'\0');
+
+    if (command_line.size() * sizeof(char16_t) > 0x100 ||
+        uc_mem_write(ctx->get_uc(), str_location, command_line.data(),
+            command_line.size() * sizeof(char16_t)) != UC_ERR_OK) {
+        throw std::runtime_error("hooks: failed to write GetCommandLineW buffer");
+    }
 
     ctx->set_result(str_location);
 }
@@ -585,7 +655,44 @@ void hooks::message_box_ex_w(const c_emulator_ctx *ctx) {
     const auto title = converter.to_bytes(title_buffer, title_buffer + title_length);
     const auto text = converter.to_bytes(text_buffer, text_buffer + text_length);
 
+    const auto message_box_pc = ctx->get_pc();
+    const auto message_box_rsp = ctx->get_x86_reg_value(ctx->get_arch() == e_architecture::k_x86 ?
+        UC_X86_REG_ESP : UC_X86_REG_RSP);
     printf("message box: %s\n\n%s\n", title.c_str(), text.c_str());
+    printf("[unthemidator][runtime] message box diagnostics: pc=0x%llX rsp=0x%llX rcx=0x%llX rdx=0x%llX r8=0x%llX r9=0x%llX\n",
+        static_cast<unsigned long long>(message_box_pc), static_cast<unsigned long long>(message_box_rsp),
+        static_cast<unsigned long long>(ctx->get_arg(0)), static_cast<unsigned long long>(ctx->get_arg(1)),
+        static_cast<unsigned long long>(ctx->get_arg(2)), static_cast<unsigned long long>(ctx->get_arg(3)));
+
+    dump_runtime_image_on_message_box(ctx);
+    for (uint32_t stack_slot = 0; stack_slot < 16; ++stack_slot) {
+        const auto slot_address = message_box_rsp + 8ULL * stack_slot;
+        const auto slot_value = ctx->read<uint64_t>(slot_address);
+
+        if (!slot_value || (*slot_value >> 0) == 0) {
+            //
+            continue;
+        }
+
+        printf("[unthemidator][runtime] message box stack[%02u]: 0x%llX -> 0x%llX\n",
+            stack_slot, static_cast<unsigned long long>(slot_address),
+            static_cast<unsigned long long>(*slot_value));
+    }
+
+    const char *const configured_result = std::getenv("UNTHEMIDATOR_MESSAGE_BOX_RESULT");
+    unsigned long message_box_result = 1; // IDOK: normal acknowledgement, unlike IDCANCEL.
+    if (configured_result != nullptr && configured_result[0] != '\0') {
+        errno = 0;
+        char *end = nullptr;
+        message_box_result = std::strtoul(configured_result, &end, 0);
+        if (errno != 0 || end == configured_result) {
+            message_box_result = 1;
+        }
+    }
+    if (std::getenv("UNTHEMIDATOR_CONTINUE_MESSAGE_BOX") == std::string("1")) {
+        ctx->set_result(message_box_result);
+        return;
+    }
 
     throw std::runtime_error("enough...");
 }
@@ -611,7 +718,44 @@ void hooks::message_box_ex_a(const c_emulator_ctx *ctx) {
     const auto title = std::string(title_buffer);
     const auto text = std::string(text_buffer);
 
+    const auto message_box_pc = ctx->get_pc();
+    const auto message_box_rsp = ctx->get_x86_reg_value(ctx->get_arch() == e_architecture::k_x86 ?
+        UC_X86_REG_ESP : UC_X86_REG_RSP);
     printf("message box: %s\n\n%s\n", title.c_str(), text.c_str());
+    printf("[unthemidator][runtime] message box diagnostics: pc=0x%llX rsp=0x%llX rcx=0x%llX rdx=0x%llX r8=0x%llX r9=0x%llX\n",
+        static_cast<unsigned long long>(message_box_pc), static_cast<unsigned long long>(message_box_rsp),
+        static_cast<unsigned long long>(ctx->get_arg(0)), static_cast<unsigned long long>(ctx->get_arg(1)),
+        static_cast<unsigned long long>(ctx->get_arg(2)), static_cast<unsigned long long>(ctx->get_arg(3)));
+
+    dump_runtime_image_on_message_box(ctx);
+    for (uint32_t stack_slot = 0; stack_slot < 16; ++stack_slot) {
+        const auto slot_address = message_box_rsp + 8ULL * stack_slot;
+        const auto slot_value = ctx->read<uint64_t>(slot_address);
+
+        if (!slot_value || (*slot_value >> 0) == 0) {
+            //
+            continue;
+        }
+
+        printf("[unthemidator][runtime] message box stack[%02u]: 0x%llX -> 0x%llX\n",
+            stack_slot, static_cast<unsigned long long>(slot_address),
+            static_cast<unsigned long long>(*slot_value));
+    }
+
+    const char *const configured_result = std::getenv("UNTHEMIDATOR_MESSAGE_BOX_RESULT");
+    unsigned long message_box_result = 1; // IDOK: normal acknowledgement, unlike IDCANCEL.
+    if (configured_result != nullptr && configured_result[0] != '\0') {
+        errno = 0;
+        char *end = nullptr;
+        message_box_result = std::strtoul(configured_result, &end, 0);
+        if (errno != 0 || end == configured_result) {
+            message_box_result = 1;
+        }
+    }
+    if (std::getenv("UNTHEMIDATOR_CONTINUE_MESSAGE_BOX") == std::string("1")) {
+        ctx->set_result(message_box_result);
+        return;
+    }
 
     throw std::runtime_error("enough...");
 }
@@ -668,70 +812,219 @@ void hooks::nt_query_information_process(c_emulator_ctx *ctx) {
 }
 
 void hooks::nt_query_system_information(const c_emulator_ctx *ctx) {
+    const auto entry_pc = ctx->get_pc();
+    const auto entry_rsp = ctx->get_x86_reg_value(ctx->get_arch() == e_architecture::k_x86 ?
+        UC_X86_REG_ESP : UC_X86_REG_RSP);
+    const auto entry_ra = ctx->read<uint64_t>(entry_rsp);
+    printf("[unthemidator][runtime] NtQuerySystemInformation: class=%llu buffer=0x%llX length=%llu return_length=0x%llX pc=0x%llX rsp=0x%llX ra=0x%llX\n",
+        static_cast<unsigned long long>(ctx->get_arg(0)),
+        static_cast<unsigned long long>(ctx->get_arg(1)),
+        static_cast<unsigned long long>(static_cast<uint32_t>(ctx->get_arg(2))),
+        static_cast<unsigned long long>(ctx->get_arg(3)),
+        static_cast<unsigned long long>(entry_pc), static_cast<unsigned long long>(entry_rsp),
+        static_cast<unsigned long long>(entry_ra.value_or(0)));
     const auto sys_info_class = static_cast<uint32_t>(ctx->get_arg(0));
     const auto sys_info_buffer = ctx->get_arg(1);
     const auto sys_info_length = static_cast<uint32_t>(ctx->get_arg(2));
     const auto return_length_buffer = ctx->get_arg(3);
 
     uint32_t nt_status = 0;
-
     if (sys_info_class == 11) {
-        // SystemModuleInformation
-        const auto query_modules = [&]<typename T>() {
-            struct s_module_list {
-                uint32_t number_of_modules;
+        // SystemModuleInformation. Default remains the upstream one-module synthetic host.
+        // UNTHEMIDATOR_SYNTHETIC_SYSTEM_MODULE_COUNT selects a pinned 246-module profile.
+        uint32_t profile_module_count = 1;
 
-                struct {
-                    T section, mapped_base, image_base;
-                    uint32_t image_size, flags;
-                    uint16_t load_order_index, init_order_index, load_count, offset_to_file_name;
-                    uint8_t full_path_name[256];
-                } modules[1];
+        if (const char *configured_count = std::getenv("UNTHEMIDATOR_SYNTHETIC_SYSTEM_MODULE_COUNT");
+            configured_count != nullptr && configured_count[0] != 0) {
+            errno = 0;
+            char *configured_end = nullptr;
+            const unsigned long parsed_count = std::strtoul(configured_count, &configured_end, 10);
+            if (errno == 0 && configured_end != configured_count && parsed_count > 0) {
+                profile_module_count = static_cast<uint32_t>(
+                    std::min<unsigned long>(parsed_count, synthetic_system_modules.size()));
+            }
+        }
+
+        if (ctx->get_arch() == e_architecture::k_x86) {
+            profile_module_count = 1;
+
+            struct s_x86_module {
+                uint32_t section, mapped_base, image_base;
+                uint32_t image_size, flags;
+                uint16_t load_order_index, init_order_index, load_count, offset_to_file_name;
+                uint8_t full_path_name[256];
             };
 
-            s_module_list info{};
-            info.number_of_modules = 1;
+            static_assert(sizeof(s_x86_module) == 284);
+            struct s_x86_module_list {
+                uint32_t number_of_modules;
+                s_x86_module modules[1];
+            };
 
+            s_x86_module_list info{};
+            info.number_of_modules = 1;
             auto &module = info.modules[0];
 
             constexpr char module_path[] = R"(\SystemRoot\system32\ntoskrnl.exe)";
-            [[maybe_unused]] constexpr char module_name[] = "ntoskrnl.exe";
-
-            module.image_base = static_cast<T>(sizeof(T) == 4 ? 0x80400000ULL : 0xFFFFF80000000000ULL);
+            constexpr char module_name[] = "ntoskrnl.exe";
+            module.image_base = 0x80400000;
             module.image_size = 0x1000000;
             module.load_order_index = 0;
             module.init_order_index = 0;
             module.load_count = 1;
             module.offset_to_file_name = sizeof(module_path) - sizeof(module_name);
-
             memcpy(module.full_path_name, module_path, sizeof(module_path));
 
-            constexpr uint32_t required_length = sizeof(info);
-
+            const uint32_t required_length = sizeof(info);
             if (return_length_buffer) {
                 if (uc_mem_write(ctx->get_uc(), return_length_buffer, &required_length,
                     sizeof(required_length)) != UC_ERR_OK) {
-                    //
-                    nt_status = 0xC0000005; // STATUS_ACCESS_VIOLATION
+                    nt_status = 0xC0000005;
                 }
             }
-
             if (sys_info_length < required_length) {
-                nt_status = 0xC0000004; // STATUS_INFO_LENGTH_MISMATCH
+                nt_status = 0xC0000004;
             }
-
             if (uc_mem_write(ctx->get_uc(), sys_info_buffer, &info, sizeof(info)) != UC_ERR_OK) {
-                nt_status = 0xC0000005; // STATUS_ACCESS_VIOLATION
+                nt_status = 0xC0000005;
             }
-        };
 
-        if (ctx->get_arch() == e_architecture::k_x86) {
-            query_modules.operator()<uint32_t>();
+            printf("[unthemidator][runtime] SystemModuleInformation profile: modules=%u required=%u\n",
+                profile_module_count, required_length);
         } else {
-            query_modules.operator()<uint64_t>();
+            struct s_x64_module {
+                uint64_t section, mapped_base, image_base;
+                uint32_t image_size, flags;
+                uint16_t load_order_index, init_order_index, load_count, offset_to_file_name;
+                uint8_t full_path_name[256];
+            };
+            struct s_x64_module_list_header {
+                uint32_t number_of_modules;
+                uint32_t padding;
+            };
+
+            static_assert(sizeof(s_x64_module) == 296);
+            static_assert(sizeof(s_x64_module_list_header) == 8);
+
+            std::vector<uint8_t> modules(sizeof(s_x64_module_list_header) +
+                static_cast<size_t>(profile_module_count) * sizeof(s_x64_module));
+            auto *module_list_header = reinterpret_cast<s_x64_module_list_header *>(modules.data());
+            module_list_header->number_of_modules = profile_module_count;
+            module_list_header->padding = 0;
+            auto *module_rows = reinterpret_cast<s_x64_module *>(modules.data() +
+                sizeof(s_x64_module_list_header));
+            for (uint32_t module_index = 0; module_index < profile_module_count; ++module_index) {
+                const auto &source = synthetic_system_modules[module_index];
+                auto &module = module_rows[module_index];
+
+                module.section = 0;
+                module.mapped_base = 0;
+                module.image_base = 0xFFFFF80000000000ULL + 0x100000ULL * module_index;
+                module.image_size = source.image_size;
+                module.flags = source.flags;
+                module.load_order_index = source.load_order_index;
+                module.init_order_index = source.init_order_index;
+                module.load_count = source.load_count;
+                module.offset_to_file_name = source.offset_to_file_name;
+
+                const auto path_length = std::strlen(source.full_path);
+                if (path_length >= sizeof(module.full_path_name)) {
+                    throw std::runtime_error("synthetic system module path is too long");
+                }
+                memcpy(module.full_path_name, source.full_path, path_length + 1);
+            }
+
+            const uint32_t required_length = sizeof(s_x64_module_list_header) +
+                static_cast<uint32_t>(profile_module_count) * sizeof(s_x64_module);
+            if (return_length_buffer) {
+                if (uc_mem_write(ctx->get_uc(), return_length_buffer, &required_length,
+                    sizeof(required_length)) != UC_ERR_OK) {
+                    nt_status = 0xC0000005;
+                }
+            }
+            if (sys_info_length < required_length) {
+                nt_status = 0xC0000004;
+            }
+            if (nt_status == 0 &&
+                uc_mem_write(ctx->get_uc(), sys_info_buffer, modules.data(), required_length) != UC_ERR_OK) {
+                nt_status = 0xC0000005;
+            }
+
+            printf("[unthemidator][runtime] SystemModuleInformation profile: modules=%u required=%u buffer=%u\n",
+                profile_module_count, required_length, sys_info_length);
         }
     } else {
-        throw std::runtime_error("NtQuerySystemInformation: unsupported sys_info class");
+        throw std::runtime_error("NtQuerySystemInformation: unsupported sys_info_class");
+    }
+
+
+
+
+    printf("[unthemidator][runtime] NtQuerySystemInformation: status=0x%08llX class=%llu\n",
+        static_cast<unsigned long long>(nt_status), static_cast<unsigned long long>(ctx->get_arg(0)));
+
+    static uint32_t system_module_query_count = 0;
+
+    if (ctx->get_arg(0) == 11) {
+        ++system_module_query_count;
+
+        // This path currently invokes SystemModuleInformation nine times. Diagnose only the
+        // final invocation so read-only tracing does not repeatedly rewrite an 18 MiB image.
+        if (system_module_query_count == 9) {
+            if (!unthemidator_diagnostics::guest_trace_path.empty()) {
+                unthemidator_diagnostics::guest_trace.clear();
+                unthemidator_diagnostics::trace_after_system_module_queries = true;
+                printf("[unthemidator][runtime] startup guest trace armed at ninth SystemModuleInformation call\n");
+            }
+
+            constexpr std::array<uc_x86_reg, 17> diagnostic_registers = {
+                UC_X86_REG_RAX, UC_X86_REG_RBX, UC_X86_REG_RCX, UC_X86_REG_RDX,
+                UC_X86_REG_RSI, UC_X86_REG_RDI, UC_X86_REG_RBP, UC_X86_REG_RSP,
+                UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_R10, UC_X86_REG_R11,
+                UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15,
+                UC_X86_REG_RIP
+            };
+
+            printf("[unthemidator][runtime] NtQuerySystemInformation ninth-call GPRs:");
+            for (const auto reg : diagnostic_registers) {
+                printf(" %#llx", static_cast<unsigned long long>(ctx->get_x86_reg_value(reg)));
+            }
+            printf("\\n");
+
+            printf("[unthemidator][runtime] NtQuerySystemInformation ninth-call pointed qwords:");
+            for (const auto reg : diagnostic_registers) {
+                const auto value = ctx->get_x86_reg_value(reg);
+                if (value < 0x10000) {
+                    continue;
+                }
+
+                const auto pointed = ctx->read<uint64_t>(value);
+                printf(" [%#llx]=%#llx", static_cast<unsigned long long>(value),
+                    static_cast<unsigned long long>(pointed.value_or(0)));
+            }
+            printf("\\n");
+
+            printf("[unthemidator][runtime] NtQuerySystemInformation ninth-call stack:");
+            for (uint32_t stack_slot = 0; stack_slot < 32; ++stack_slot) {
+                const auto slot_address = ctx->get_x86_reg_value(UC_X86_REG_RSP) + 8ULL * stack_slot;
+                const auto slot_value = ctx->read<uint64_t>(slot_address);
+                printf(" [%02u:%#llx]=%#llx", stack_slot,
+                    static_cast<unsigned long long>(slot_address),
+                    static_cast<unsigned long long>(slot_value.value_or(0)));
+            }
+            printf("\\n");
+
+            const auto module_buffer = ctx->get_arg(1);
+            printf("[unthemidator][runtime] NtQuerySystemInformation ninth-call module-buffer qwords:");
+            for (uint32_t word_index = 0; word_index < 40; ++word_index) {
+                const auto value = ctx->read<uint64_t>(module_buffer + 8ULL * word_index);
+                printf(" [%02u]=%#llx", word_index,
+                    static_cast<unsigned long long>(value.value_or(0)));
+            }
+            printf("\\n");
+
+            dump_runtime_image_on_message_box(ctx);
+        }
     }
 
     ctx->set_result(nt_status);

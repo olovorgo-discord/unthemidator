@@ -59,6 +59,30 @@ Some binaries rely on custom modules shipped with the program. You can simply pu
 in the `modules` directory before unpacking such binaries. The same can be done for missing system 
 modules, which is useful if you're running unthemidator on a Unix system.
 
+#### Runtime diagnostics and fidelity controls
+
+The default behavior remains conservative. Optional environment variables add bounded diagnostic evidence without weakening the promise that the protected target is never executed on the host.
+
+- `UNTHEMIDATOR_CONTINUE_MESSAGE_BOX=1` acknowledges a hooked message box and continues emulation. Without it, a message box remains an evidence-bearing stop.
+- `UNTHEMIDATOR_MESSAGE_BOX_RESULT=<value>` selects the numeric Win32 result returned by a continued message box. The default result is `1`, meaning `IDOK`. Invalid values safely fall back to `IDOK`.
+- `UNTHEMIDATOR_RUNTIME_DUMP_PATH=<path>` writes the current emulated image to disk when a message box fires. This happens entirely from emulator memory and never launches the target.
+- `UNTHEMIDATOR_SYNTHETIC_SYSTEM_MODULE_COUNT=<1..246>` selects a pinned synthetic `SystemModuleInformation` profile for x64 guests. The x86 path always uses the historical one-module profile. Values above the pinned profile are clamped to 246.
+- `UNTHEMIDATOR_STARTUP_TRACE_PATH=<csv-path>` arms a bounded post-API guest trace after the ninth `SystemModuleInformation` query. The trace retains the newest 200,000 instruction records, records common x64 GPRs and EFLAGS, and reports the number of records dropped from the beginning of execution.
+
+Message-box diagnostics print the hook PC, stack pointer, the four Win64 argument registers, and the first 16 stack slots. These observations make it practical to distinguish a legitimate runtime prompt from an anti-analysis gate without guessing from the message text alone.
+
+#### Building on Windows
+
+Use CMake with Visual Studio after initializing submodules.
+
+```powershell
+git submodule update --init --recursive
+cmake -S . -B build\windows-x64-release -A x64
+cmake --build build\windows-x64-release --config Release --parallel
+```
+
+The executable is written to `build\windows-x64-release\Release\unthemidator.exe`.
+
 #### Reporting Issues
 
 If you have a problem or something isn't working as intended (or not working at all), create an issue in this repository.

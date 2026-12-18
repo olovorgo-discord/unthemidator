@@ -28,6 +28,7 @@ namespace {
 }
 
 int main(int argc, char *argv[]) {
+    std::cout << std::unitbuf;
     s_cli_options options{};
 
     std::string input_path;
@@ -342,7 +343,7 @@ int main(int argc, char *argv[]) {
                 "user32.dll",
                 {
                     { "MessageBoxExW", { hooks::message_box_ex_w, 5 } }, // never called unless there's an error
-                    { "MessageBoxExA", { hooks::message_box_ex_w, 5 } }, // never called unless there's an error
+                    { "MessageBoxExA", { hooks::message_box_ex_a, 5 } }, // never called unless there's an error
 
                     { "FindWindowA", { hooks::dummy_function, 2 } },
                     { "GetWindowTextA", { hooks::dummy_function, 3 } },

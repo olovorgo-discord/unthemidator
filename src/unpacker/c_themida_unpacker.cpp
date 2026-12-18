@@ -3,12 +3,22 @@
 #include <algorithm>
 #include <iostream>
 #include <chrono>
+#include <cstdlib>
+#include <fstream>
 #include <ranges>
 
 #include "../emulator/hooks.hpp"
 #include "../pe/pe_structs.hpp"
 
 #undef max
+
+namespace unthemidator_diagnostics {
+    bool trace_after_system_module_queries = false;
+    std::string guest_trace_path;
+    std::deque<s_guest_trace_record> guest_trace;
+    uint64_t guest_trace_total = 0;
+    uint64_t guest_trace_dropped = 0;
+}
 
 c_themida_unpacker::c_themida_unpacker(const s_unpacker_options options, const std::shared_ptr<c_pe_image> &pe_image,
     const std::shared_ptr<c_emulator_ctx> &emulator_ctx, const std::shared_ptr<c_memory_manager> &memory_manager)
@@ -153,6 +163,9 @@ void c_themida_unpacker::startup() {
         throw std::runtime_error("startup: failed to write entry return address");
     }
 
+    std::cout << "[unthemidator][startup] return sentinel - 0x" << std::hex << return_address <<
+        ", entry SP - 0x" << entry_sp << std::dec << std::endl;
+
     // initialize entrypoint call arguments (assume default dll entry signature)
     m_emulator_ctx->set_arg(0, m_memory_manager->get_image_base());
     m_emulator_ctx->set_arg(1, 1); // DLL_PROCESS_ATTACH
@@ -242,13 +255,77 @@ void c_themida_unpacker::startup() {
                 }
             }
         } else {
+            const char *const configured_guest_trace_path = std::getenv("UNTHEMIDATOR_STARTUP_TRACE_PATH");
+            unthemidator_diagnostics::guest_trace_path =
+                configured_guest_trace_path != nullptr ? configured_guest_trace_path : "";
+            unthemidator_diagnostics::guest_trace.clear();
+            unthemidator_diagnostics::guest_trace_total = 0;
+            unthemidator_diagnostics::guest_trace_dropped = 0;
+            unthemidator_diagnostics::trace_after_system_module_queries = false;
+
             m_emulator_ctx->run(pc, return_address);
+
+            const auto startup_final_pc = m_emulator_ctx->get_pc();
+            const auto startup_final_sp = m_emulator_ctx->get_x86_reg_value(sp_reg);
+            const auto startup_top_of_stack = m_emulator_ctx->read<uint64_t>(startup_final_sp);
+            const auto startup_final_eflags = m_emulator_ctx->get_x86_reg_value(UC_X86_REG_EFLAGS);
+
+            std::cout << "[unthemidator][startup] run complete - pc=0x" << std::hex << startup_final_pc <<
+                ", sp=0x" << startup_final_sp << ", [sp]=0x" << startup_top_of_stack.value_or(0) <<
+                ", eflags=0x" << startup_final_eflags << ", sentinel=0x" << return_address <<
+                ", stopped=" << (m_emulator_ctx->is_stopped() ? 1 : 0) << std::dec <<
+                ", called_addresses=" << m_called_addresses.size() <<
+                ", unpacked_regions=" << m_unpacked_region_count.load() << std::endl;
         }
-    } catch (std::runtime_error &) {
+    } catch (std::runtime_error &error) {
+        const auto caught_pc = m_emulator_ctx->get_pc();
+        const auto caught_sp = m_emulator_ctx->get_x86_reg_value(sp_reg);
+        const auto caught_top_of_stack = m_emulator_ctx->read<uint64_t>(caught_sp);
+
+        std::cout << "[unthemidator][startup] caught runtime error - what=\"" << error.what() <<
+            "\", pc=0x" << std::hex << caught_pc << ", sp=0x" << caught_sp <<
+            ", [sp]=0x" << caught_top_of_stack.value_or(0) <<
+            ", sentinel=0x" << return_address <<
+            ", stopped=" << (m_emulator_ctx->is_stopped() ? 1 : 0) << std::dec <<
+            ", called_addresses=" << m_called_addresses.size() <<
+            ", unpacked_regions=" << m_unpacked_region_count.load() << std::endl;
+
         // only throw if there are no OEP candidates
         if (m_called_addresses.empty() && m_unpacked_region_count.load() > 0) {
             throw;
         }
+    }
+
+    if (!unthemidator_diagnostics::guest_trace_path.empty()) {
+        std::ofstream guest_trace_file(unthemidator_diagnostics::guest_trace_path,
+            std::ios::binary | std::ios::trunc);
+
+        if (!guest_trace_file) {
+            std::cerr << "[unthemidator][runtime] failed to open startup guest trace: " <<
+                unthemidator_diagnostics::guest_trace_path << std::endl;
+        } else {
+            guest_trace_file <<
+                "sequence,address,size,rax,rbx,rcx,rdx,rsi,rdi,rbp,rsp,"
+                "r8,r9,r10,r11,r12,r13,r14,r15,eflags\n";
+
+            for (const auto &record : unthemidator_diagnostics::guest_trace) {
+                guest_trace_file <<
+                    record.sequence << ',' << record.address << ',' << record.size << ',' <<
+                    record.rax << ',' << record.rbx << ',' << record.rcx << ',' << record.rdx << ',' <<
+                    record.rsi << ',' << record.rdi << ',' << record.rbp << ',' << record.rsp << ',' <<
+                    record.r8 << ',' << record.r9 << ',' << record.r10 << ',' << record.r11 << ',' <<
+                    record.r12 << ',' << record.r13 << ',' << record.r14 << ',' << record.r15 << ',' <<
+                    record.eflags << '\n';
+            }
+
+            std::cout << "[unthemidator][runtime] wrote startup guest trace: " <<
+                unthemidator_diagnostics::guest_trace_path << ", records=" <<
+                unthemidator_diagnostics::guest_trace.size() << ", total=" <<
+                unthemidator_diagnostics::guest_trace_total << ", dropped=" <<
+                unthemidator_diagnostics::guest_trace_dropped << std::endl;
+        }
+
+        unthemidator_diagnostics::trace_after_system_module_queries = false;
     }
 
     m_emulator_ctx->remove_mem_hook(image_base);

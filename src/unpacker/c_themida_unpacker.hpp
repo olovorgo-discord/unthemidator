@@ -3,6 +3,8 @@
 
 #include <deque>
 #include <map>
+#include <string>
+#include <vector>
 
 #include "../emulator/c_emulator.hpp"
 #include "../pe/c_pe_image.hpp"
@@ -10,6 +12,27 @@
 #include "themida_structs.hpp"
 #include "s_themida_instruction.hpp"
 #include "c_loader_generator.hpp"
+
+namespace unthemidator_diagnostics {
+    inline constexpr size_t guest_trace_limit = 200000;
+
+    struct s_guest_trace_record {
+        uint64_t sequence = 0;
+        uint64_t address = 0;
+        uint32_t size = 0;
+        uint64_t rax = 0, rbx = 0, rcx = 0, rdx = 0;
+        uint64_t rsi = 0, rdi = 0, rbp = 0, rsp = 0;
+        uint64_t r8 = 0, r9 = 0, r10 = 0, r11 = 0;
+        uint64_t r12 = 0, r13 = 0, r14 = 0, r15 = 0;
+        uint64_t eflags = 0;
+    };
+
+    extern bool trace_after_system_module_queries;
+    extern std::string guest_trace_path;
+    extern std::deque<s_guest_trace_record> guest_trace;
+    extern uint64_t guest_trace_total;
+    extern uint64_t guest_trace_dropped;
+}
 
 class c_themida_unpacker {
 public:
